@@ -24,7 +24,12 @@ async def async_setup_entry(
         raise ConfigEntryNotReady(
             f"Could not find Hatch Rest device with address {address}"
         )
-    hatch_rest_device = PyHatchBabyRestAsync(ble_device)
+    hatch_rest_device = PyHatchBabyRestAsync(
+        ble_device,
+        ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+            hass, address.upper(), connectable=True
+        ),
+    )
     coordinator = HatchBabyRestUpdateCoordinator(
         hass,
         entry.unique_id,

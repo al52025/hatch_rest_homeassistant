@@ -11,6 +11,8 @@ from datetime import datetime
 import logging
 from time import monotonic
 
+from collections.abc import Callable
+
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import (
     BleakAbortedError,
@@ -34,10 +36,19 @@ def _assert_value(check_val: list[str], index: int, assert_val: str):
 class PyHatchBabyRestAsync:
     """An asynchronous interface to a Hatch Rest device using bleak."""
 
-    def __init__(self, ble_device: BLEDevice) -> None:
+    def __init__(
+        self,
+        ble_device: BLEDevice,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    ) -> None:
         """Init PyHatchBabyRestAsync."""
         self.device = ble_device
         self.address = ble_device.address
+        # Returns the freshest BLEDevice (and so the proxy that currently hears
+        # the Hatch) instead of the one captured at startup.
+        self._ble_device_callback = ble_device_callback
+        # One operation at a time: a poll and a command must never overlap.
+        self._op_lock = asyncio.Lock()
 
         self._client: BleakClientWithServiceCache | None = None
         self._active_operations: int = 0
@@ -68,8 +79,8 @@ class PyHatchBabyRestAsync:
         _LOGGER.debug("API client has successfully disconnected")
         self._client = None
 
-    async def _client_connect(self) -> None:
-        """Connect to the device."""
+    async def _client_connect(self) -> bool:
+        """Connect to the device. Returns True when a client is connected."""
         async with self._connection_cv:
             if self._client and self._client.is_connected:
                 _LOGGER.debug(
@@ -77,7 +88,7 @@ class PyHatchBabyRestAsync:
                     self._client,
                     self._client.is_connected,
                 )
-                return
+                return True
 
             if self._connecting:
                 _LOGGER.debug(
@@ -85,7 +96,7 @@ class PyHatchBabyRestAsync:
                     self._connecting,
                 )
                 await self._connection_cv.wait()
-                return
+                return self._client is not None
 
             _LOGGER.debug("No existing connection -- setting self._connecting = True")
             self._connecting = True
@@ -96,6 +107,8 @@ class PyHatchBabyRestAsync:
                 self.device,
                 self.device.address,
                 disconnected_callback=self._client_disconnected,
+                ble_device_callback=self._ble_device_callback,
+                max_attempts=3,
             )
             _LOGGER.debug("Client connected: %s", client.is_connected)
 
@@ -113,6 +126,7 @@ class PyHatchBabyRestAsync:
             self._connecting = False
             self._client = client
             self._connection_cv.notify_all()
+        return client is not None
 
     async def _client_disconnect(self) -> None:
         """Disconnect from the device."""
@@ -143,102 +157,99 @@ class PyHatchBabyRestAsync:
                 self._active_operations,
             )
 
-    async def _send_command(self, command: str):
-        """Send a command do the device.
+    async def _read_state(self) -> None:
+        """Read and parse the device state over the current connection."""
+        raw_char_read = await self._client.read_gatt_char(CHAR_FEEDBACK)  # pyright: ignore[reportOptionalMemberAccess]
+        _LOGGER.debug("Raw char read from refresh_data: %s", raw_char_read)
 
-        :param command: The command to send.
+        # A short / empty reply used to crash with IndexError; skip it instead.
+        if len(raw_char_read) < 15:
+            _LOGGER.debug("Ignoring short reply from Hatch Rest: %s", raw_char_read)
+            return
+
+        response = [hex(x) for x in raw_char_read]
+
+        # Make sure the data is where we think it is
+        _assert_value(response, 5, "0x43")  # color
+        _assert_value(response, 10, "0x53")  # audio
+        _assert_value(response, 13, "0x50")  # power
+
+        red, green, blue, brightness = [int(x, 16) for x in response[6:10]]
+
+        self.color = (red, green, blue)
+        self.brightness = brightness
+        self.sound = PyHatchBabyRestSound(int(response[11], 16))
+        self.volume = int(response[12], 16)
+        self.power = not bool(int("11000000", 2) & int(response[14], 16))
+        _LOGGER.debug(
+            "refresh_data: color=%s brightness=%s sound=%s volume=%s power=%s",
+            self.color,
+            self.brightness,
+            self.sound,
+            self.volume,
+            self.power,
+        )
+
+    async def _send_command(self, command: str) -> bool:
+        """Send a command to the device. Returns True if it was written.
+
+        One connection is used for the write AND the follow-up state read, and
+        a failed connect is not retried a second time afterwards.
         """
-        if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
-            start = monotonic()
-            _LOGGER.debug("Started _send_command at %s", datetime.now().isoformat())
+        async with self._op_lock:
+            self._set_active_operations(1)
+            try:
+                for attempt in (1, 2):
+                    if not await self._client_connect():
+                        _LOGGER.warning(
+                            "Could not connect to Hatch Rest %s to send %s",
+                            self.address,
+                            command,
+                        )
+                        return False
+                    try:
+                        await self._client.write_gatt_char(  # pyright: ignore[reportOptionalMemberAccess]
+                            char_specifier=CHAR_TX,
+                            data=bytearray(command, "utf-8"),
+                            response=True,
+                        )
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        _LOGGER.warning(
+                            "Exception during _send_command (attempt %d) -- %r",
+                            attempt,
+                            e,
+                        )
+                        self._client = None  # force a fresh connection
+                        if attempt == 2:
+                            return False
 
-        self._set_active_operations(1)
-        await self._client_connect()
-
-        try:
-            await self._client.write_gatt_char(  # pyright: ignore[reportOptionalMemberAccess]
-                char_specifier=CHAR_TX,
-                data=bytearray(command, "utf-8"),
-                response=True,
-            )
-
-        except (
-            BleakNotFoundError,
-            BleakOutOfConnectionSlotsError,
-            BleakAbortedError,
-            BleakConnectionError,
-            Exception,  # noqa: BLE001
-        ) as e:
-            _LOGGER.warning("Exception during _send_command -- %r", e)
-
-        self._set_active_operations(-1)
-        # seemingly need some time for Hatch Rest to "catch up"
-        await asyncio.sleep(1)
-        await self.refresh_data()
-
-        if log_timing:
-            _LOGGER.debug(
-                "Finished _send_command at %s (total of %.3f seconds)",
-                datetime.now().isoformat(),
-                monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
-            )
+                # seemingly need some time for Hatch Rest to "catch up"
+                await asyncio.sleep(1)
+                try:
+                    await self._read_state()
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.debug("State read after command failed -- %r", e)
+                return True
+            finally:
+                self._set_active_operations(-1)
+                await self._client_disconnect()
 
     async def refresh_data(self):
         """Refresh data from Hatch Rest device."""
-        if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
-            start = monotonic()
-            _LOGGER.debug("Started refresh_data at %s", datetime.now().isoformat())
-
-        self._set_active_operations(1)
-        await self._client_connect()
-
-        try:
-            raw_char_read = await self._client.read_gatt_char(CHAR_FEEDBACK)  # pyright: ignore[reportOptionalMemberAccess]
-            _LOGGER.debug("Raw char read from refresh_data: %s", raw_char_read)
-
-            response = [hex(x) for x in raw_char_read]
-
-            # Make sure the data is where we think it is
-            _assert_value(response, 5, "0x43")  # color
-            _assert_value(response, 10, "0x53")  # audio
-            _assert_value(response, 13, "0x50")  # power
-
-            red, green, blue, brightness = [int(x, 16) for x in response[6:10]]
-
-            sound = PyHatchBabyRestSound(int(response[11], 16))
-            volume = int(response[12], 16)
-
-            power = not bool(int("11000000", 2) & int(response[14], 16))
-
-            self.color = (red, green, blue)
-            _LOGGER.debug("refresh_data color: %s", self.color)
-            self.brightness = brightness
-            _LOGGER.debug("refresh_data brightness: %s", self.brightness)
-            self.sound = sound
-            _LOGGER.debug("refresh_data sound: %s", self.sound)
-            self.volume = volume
-            _LOGGER.debug("refresh_data volume: %s", self.volume)
-            self.power = power
-            _LOGGER.debug("refresh_data power: %s", self.power)
-
-        except (
-            BleakNotFoundError,
-            BleakOutOfConnectionSlotsError,
-            BleakAbortedError,
-            BleakConnectionError,
-            Exception,  # noqa: BLE001
-        ) as e:
-            _LOGGER.warning("Exception during refresh_data -- %r", e)
-
-        self._set_active_operations(-1)
-        await self._client_disconnect()
-
-        if log_timing:
-            _LOGGER.debug(
-                "Finished refresh_data at %s (total of %.3f seconds)",
-                datetime.now().isoformat(),
-                monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
-            )
+        async with self._op_lock:
+            self._set_active_operations(1)
+            try:
+                if not await self._client_connect():
+                    _LOGGER.debug("refresh_data: could not connect, keeping old state")
+                    return
+                await self._read_state()
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.warning("Exception during refresh_data -- %r", e)
+                self._client = None
+            finally:
+                self._set_active_operations(-1)
+                await self._client_disconnect()
 
     async def turn_power_on(self):
         """Power on the Hatch Rest device."""

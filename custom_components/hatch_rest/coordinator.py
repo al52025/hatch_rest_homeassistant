@@ -32,7 +32,7 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=DOMAIN,
-            update_interval=timedelta(seconds=60),
+            update_interval=timedelta(seconds=300),
         )
         self.unique_id = unique_id
         self.hatch_rest_device = hatch_rest_device
