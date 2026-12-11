@@ -42,8 +42,11 @@ class HatchBabyRestSwitch(HatchBabyRestEntity, SwitchEntity):  # pyright: ignore
     async def async_turn_on(self, **_):
         """Turn on the Hatch Rest device."""
         if not self.is_on:
-            _LOGGER.debug("switch setting on")
-            await self._hatch_rest_device.turn_power_on()
+            _LOGGER.debug("switch setting on (light + sound)")
+            # The switch is the "everything" control: make sure BOTH the light
+            # and the sound come on, even if one was left muted by the light or
+            # media player controls.
+            await self._hatch_rest_device.turn_on(light=True, sound=True)
 
             # https://developers.home-assistant.io/docs/integration_fetching_data/
             # If this method is used on a coordinator that polls, it will reset the time until the next time it will poll for data.

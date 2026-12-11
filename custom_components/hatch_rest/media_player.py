@@ -147,16 +147,13 @@ class HatchBabyRestMediaPlayer(HatchBabyRestEntity, MediaPlayerEntity):  # pyrig
 
     async def async_media_play(self) -> None:
         """Play the media player."""
-        if not self._hatch_rest_device.power:
-            _LOGGER.debug("media_player _hatch_rest_device power not on -- turning on")
-            await self._hatch_rest_device.turn_power_on()
-        if previous_sound := self._previous_sound:
-            _LOGGER.debug(
-                "media_player setting source = %d (%s)",
-                previous_sound,
-                PyHatchBabyRestSound(previous_sound).name,
-            )
-            await self._hatch_rest_device.set_sound(previous_sound)
+        # One connection: power on if needed and make sure a real sound is
+        # selected. Falls back to the device's last non-"none" sound when this
+        # entity has no remembered sound (e.g. the light control muted it).
+        _LOGGER.debug("media_player play (source=%s)", self._previous_sound)
+        await self._hatch_rest_device.turn_on(
+            sound=True, source=self._previous_sound
+        )
 
         # https://developers.home-assistant.io/docs/integration_fetching_data/
         # If this method is used on a coordinator that polls, it will reset the time until the next time it will poll for data.
