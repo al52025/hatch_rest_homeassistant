@@ -237,6 +237,21 @@ class PyHatchBabyRestAsync:
 
     async def refresh_data(self):
         """Refresh data from Hatch Rest device."""
+        # Skip the poll when no connectable proxy currently hears the Hatch.
+        # Connecting would only burn ~20s per attempt while holding the lock,
+        # which delays any command issued meanwhile. Checked before taking the
+        # lock so a poll never queues up behind a command either.
+        if (
+            self._ble_device_callback is not None
+            and self._ble_device_callback() is None
+        ):
+            _LOGGER.debug(
+                "refresh_data: Hatch Rest %s not currently seen by any connectable "
+                "proxy, skipping poll",
+                self.address,
+            )
+            return
+
         async with self._op_lock:
             self._set_active_operations(1)
             try:
